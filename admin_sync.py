@@ -164,15 +164,17 @@ with sync_tab:
     )
     with st.form("refresh_database"):
         date_columns = st.columns(2)
+        latest_complete_day = date.today() - timedelta(days=1)
         start_date = date_columns[0].date_input(
             "Start date",
-            value=date.today() - timedelta(days=90),
+            value=latest_complete_day - timedelta(days=90),
             max_value=date.today(),
         )
         end_date = date_columns[1].date_input(
             "End date",
-            value=date.today(),
+            value=latest_complete_day,
             max_value=date.today(),
+            help="Yesterday is the default because the current day may return no content until STATSports sessions are available.",
         )
         refresh_clicked = st.form_submit_button(
             "Pull STATSports and publish database",
