@@ -413,8 +413,14 @@ def pull_day(day_string: str, http: requests.Session, third_party_id: str) -> li
             "sessionEndDate": f"{day_string}T23:59:59",
         },
     )
+    # STATSports returns HTTP 204 when the requested date has no available
+    # session content. This is a valid empty day, not a failed range pull.
+    if status == 204:
+        return []
     if status != 200:
         raise RuntimeError(f"STATSports pull failed for {day_string}: HTTP {status} | {data}")
+    if data in (None, "", []):
+        return []
 
     rows: list[dict[str, Any]] = []
     sessions = data if isinstance(data, list) else [data]
