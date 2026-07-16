@@ -35,6 +35,7 @@ SHEET_MANUAL_GROUPS = "Nationals Manual Groups"
 SHEET_PLANNING = "Nationals Planning Profiles"
 SHEET_SYNC_LOG = "Nationals Sync Log"
 SHEET_SAVED_PRACTICES = "Nationals Saved Practices"
+SHEET_DRILL_TAGS = "Nationals Drill Tags"
 
 BASERUNNING_NAME_PATTERNS = [
     r"\bbaserun(?:ning)?\b",
@@ -308,6 +309,64 @@ def player_name(session_player: dict[str, Any]) -> str:
     return f"Player {session_player.get('id', '?')}"
 
 
+def _position_value_text(value: Any) -> str:
+    """Flatten common STATSports position payload shapes into readable text."""
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        preferred = [
+            value.get("displayName"), value.get("name"), value.get("positionName"),
+            value.get("abbreviation"), value.get("shortName"), value.get("code"),
+        ]
+        text = " / ".join(str(item).strip() for item in preferred if item not in (None, ""))
+        if text:
+            return text
+        return " / ".join(_position_value_text(item) for item in value.values() if item not in (None, ""))
+    if isinstance(value, (list, tuple, set)):
+        return " / ".join(filter(None, (_position_value_text(item) for item in value)))
+    return str(value).strip()
+
+
+def player_position(session_player: dict[str, Any]) -> str:
+    """Read a player's position from several API field variants."""
+    details = session_player.get("playerDetails") or {}
+    keys = [
+        "position", "positionName", "primaryPosition", "playerPosition",
+        "playingPosition", "positions", "sportPosition", "role",
+    ]
+    values: list[str] = []
+    for source in (details, session_player):
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            text = _position_value_text(source.get(key))
+            if text and text.lower() not in {item.lower() for item in values}:
+                values.append(text)
+    return " / ".join(values)
+
+
+def classify_player_position(position_text: str) -> str:
+    """Map roster positions into Infield, Outfield, Both, or Other."""
+    text = re.sub(r"[^A-Z0-9]+", " ", str(position_text or "").upper()).strip()
+    tokens = set(text.split())
+    if not tokens:
+        return "Other"
+    infield_tokens = {"IF", "INF", "INFIELD", "INFIELDER", "1B", "2B", "3B", "SS", "SHORTSTOP"}
+    outfield_tokens = {"OF", "OUTFIELD", "OUTFIELDER", "LF", "CF", "RF"}
+    has_infield = bool(tokens & infield_tokens) or "FIRST BASE" in text or "SECOND BASE" in text or "THIRD BASE" in text
+    has_outfield = bool(tokens & outfield_tokens) or "LEFT FIELD" in text or "CENTER FIELD" in text or "RIGHT FIELD" in text
+    if "UTILITY" in tokens or "UT" in tokens:
+        has_infield = True
+        has_outfield = True
+    if has_infield and has_outfield:
+        return "Both"
+    if has_infield:
+        return "Infield"
+    if has_outfield:
+        return "Outfield"
+    return "Other"
+
+
 def kpi(drill: dict[str, Any], field: str, cast=None) -> float:
     value = (drill.get("drillKpi") or {}).get(field)
     if cast:
@@ -434,6 +493,8 @@ def pull_day(day_string: str, http: requests.Session, third_party_id: str) -> li
                 continue
             athlete_name = player_name(session_player)
             player_id = session_player.get("id") or session_player.get("playerId") or ""
+            position_raw = player_position(session_player)
+            position_group = classify_player_position(position_raw)
             for drill in session_player.get("drills") or []:
                 if not isinstance(drill, dict):
                     continue
@@ -453,6 +514,8 @@ def pull_day(day_string: str, http: requests.Session, third_party_id: str) -> li
                     "session_name": session_name,
                     "player_id": player_id,
                     "player_name": athlete_name,
+                    "player_position_raw": position_raw,
+                    "player_position_group": position_group,
                     "drill_name_raw": raw_name,
                     "drill_name": drill_name,
                     "drill_source": drill_source_type(raw_name),
@@ -538,6 +601,155 @@ def summarize_observations(rows: pd.DataFrame) -> dict[str, Any]:
         "p25_accels_per_min": percentile(accels, 0.25),
         "p75_accels_per_min": percentile(accels, 0.75),
     }
+
+
+VALID_DRILL_TAGS = {"Infield", "Outfield", "Both"}
+
+
+def _bool_value(value: Any) -> bool:
+    return str(value).strip().lower() in {"true", "1", "yes", "y"}
+
+
+def _fallback_drill_tag(drill_name: str, category: str) -> tuple[str, str]:
+    text = f"{drill_name} {category}".lower()
+    if any(word in text for word in ["outfield", "drop step", "route", "crow hop", "fly ball", "wall"]):
+        return "Outfield", "Estimated from the drill name because player positions were unavailable."
+    if any(word in text for word in ["infield", "ground ball", "double play", "fungo", "backhand", "forehand"]):
+        return "Infield", "Estimated from the drill name because player positions were unavailable."
+    return "Both", "No clear participant-position signal; defaulted to Both for staff visibility."
+
+
+def build_drill_tag_estimates(raw: pd.DataFrame, existing: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Estimate drill eligibility from the unique infielders/outfielders who performed it."""
+    columns = [
+        "drill_name", "suggested_tag", "final_tag", "confirmed", "confidence", "reason",
+        "infield_players", "outfield_players", "both_players", "other_players",
+        "infield_observations", "outfield_observations", "both_observations", "other_observations",
+        "tag_source", "updated_at",
+    ]
+    if raw is None or raw.empty or "drill_name" not in raw.columns:
+        return pd.DataFrame(columns=columns)
+
+    work = raw.copy()
+    if "player_position_group" not in work.columns:
+        if "player_position_raw" in work.columns:
+            work["player_position_group"] = work["player_position_raw"].apply(classify_player_position)
+        else:
+            work["player_position_group"] = "Other"
+    work["player_position_group"] = work["player_position_group"].fillna("Other").astype(str)
+    work["player_position_group"] = work["player_position_group"].where(
+        work["player_position_group"].isin({"Infield", "Outfield", "Both", "Other"}), "Other"
+    )
+
+    existing_lookup: dict[str, dict[str, Any]] = {}
+    if existing is not None and not existing.empty and "drill_name" in existing.columns:
+        existing_lookup = existing.drop_duplicates("drill_name", keep="last").set_index("drill_name").to_dict("index")
+
+    rows: list[dict[str, Any]] = []
+    now = pd.Timestamp.now().isoformat(timespec="seconds")
+    for drill_name, group in work.groupby("drill_name", sort=True):
+        player_counts = {}
+        obs_counts = {}
+        for label in ["Infield", "Outfield", "Both", "Other"]:
+            subset = group[group["player_position_group"] == label]
+            player_counts[label] = int(subset["player_name"].nunique()) if "player_name" in subset else 0
+            obs_counts[label] = int(len(subset))
+
+        # A player classified as Both contributes evidence to both sides.
+        infield_evidence = player_counts["Infield"] + player_counts["Both"]
+        outfield_evidence = player_counts["Outfield"] + player_counts["Both"]
+        recognized = infield_evidence + outfield_evidence
+        category = str(group["category"].mode().iloc[0]) if "category" in group and group["category"].notna().any() else "General"
+
+        if recognized > 0:
+            if infield_evidence > 0 and outfield_evidence == 0:
+                suggested = "Infield"
+            elif outfield_evidence > 0 and infield_evidence == 0:
+                suggested = "Outfield"
+            else:
+                infield_share = infield_evidence / max(recognized, 1)
+                if infield_share >= 0.75:
+                    suggested = "Infield"
+                elif infield_share <= 0.25:
+                    suggested = "Outfield"
+                else:
+                    suggested = "Both"
+            if recognized >= 8:
+                confidence = "High"
+            elif recognized >= 3:
+                confidence = "Medium"
+            else:
+                confidence = "Low"
+            reason = (
+                f"Based on unique participants: {player_counts['Infield']} infield, "
+                f"{player_counts['Outfield']} outfield, {player_counts['Both']} multi-position, "
+                f"and {player_counts['Other']} other/unknown."
+            )
+        else:
+            suggested, reason = _fallback_drill_tag(str(drill_name), category)
+            confidence = "Low"
+
+        previous = existing_lookup.get(str(drill_name), {})
+        previous_final = str(previous.get("final_tag") or "").strip()
+        previous_confirmed = _bool_value(previous.get("confirmed"))
+        final_tag = previous_final if previous_confirmed and previous_final in VALID_DRILL_TAGS else suggested
+        confirmed = bool(previous_confirmed and previous_final in VALID_DRILL_TAGS)
+        rows.append(
+            {
+                "drill_name": str(drill_name),
+                "suggested_tag": suggested,
+                "final_tag": final_tag,
+                "confirmed": confirmed,
+                "confidence": confidence,
+                "reason": reason,
+                "infield_players": player_counts["Infield"],
+                "outfield_players": player_counts["Outfield"],
+                "both_players": player_counts["Both"],
+                "other_players": player_counts["Other"],
+                "infield_observations": obs_counts["Infield"],
+                "outfield_observations": obs_counts["Outfield"],
+                "both_observations": obs_counts["Both"],
+                "other_observations": obs_counts["Other"],
+                "tag_source": "Confirmed by admin" if confirmed else "Participant estimate",
+                "updated_at": str(previous.get("updated_at") or now) if confirmed else now,
+            }
+        )
+    return pd.DataFrame(rows, columns=columns).sort_values(["confirmed", "confidence", "drill_name"]).reset_index(drop=True)
+
+
+def apply_drill_tags_to_planning(planning: pd.DataFrame, drill_tags: pd.DataFrame | None) -> pd.DataFrame:
+    """Attach Infield/Outfield/Both eligibility to every staff-facing profile."""
+    if planning is None or planning.empty:
+        return planning
+    out = planning.copy()
+    lookup: dict[str, dict[str, Any]] = {}
+    if drill_tags is not None and not drill_tags.empty and "drill_name" in drill_tags.columns:
+        lookup = drill_tags.drop_duplicates("drill_name", keep="last").set_index("drill_name").to_dict("index")
+
+    tags: list[str] = []
+    sources: list[str] = []
+    confidences: list[str] = []
+    for _, row in out.iterrows():
+        source_drills = parse_json_list(row.get("source_drills"))
+        source_rows = [lookup.get(name, {}) for name in source_drills]
+        source_tags = [str(item.get("final_tag") or item.get("suggested_tag") or "Both") for item in source_rows]
+        source_tags = [tag for tag in source_tags if tag in VALID_DRILL_TAGS]
+        if not source_tags:
+            final_tag = "Both"
+        elif len(set(source_tags)) == 1:
+            final_tag = source_tags[0]
+        else:
+            final_tag = "Both"
+        all_confirmed = bool(source_rows) and all(_bool_value(item.get("confirmed")) for item in source_rows)
+        confidence_values = {str(item.get("confidence") or "Low") for item in source_rows}
+        confidence = "High" if confidence_values == {"High"} else ("Medium" if "Low" not in confidence_values and source_rows else "Low")
+        tags.append(final_tag)
+        sources.append("Confirmed" if all_confirmed else "Estimated")
+        confidences.append(confidence)
+    out["position_tag"] = tags
+    out["position_tag_source"] = sources
+    out["position_tag_confidence"] = confidences
+    return out
 
 
 def build_individual_profiles(raw: pd.DataFrame) -> pd.DataFrame:
